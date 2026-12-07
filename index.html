@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reporte de incidencias de suministros</title>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root{font-family:Arial,Helvetica,sans-serif;color:#172033;background:#f4f6fb}
+    *{box-sizing:border-box}body{margin:0}.wrap{max-width:1200px;margin:auto;padding:32px 20px}
+    header{margin-bottom:24px}h1{margin:0 0 8px;font-size:30px}h2{font-size:18px;margin:0 0 8px}
+    p{color:#64748b;margin:5px 0}.panel,.stat{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;margin-bottom:18px;box-shadow:0 4px 15px #0f172a08}
+    .upload{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.upload input{max-width:100%}
+    button{border:0;background:#2457d6;color:#fff;padding:12px 17px;border-radius:9px;font-weight:bold;cursor:pointer}
+    button:disabled{opacity:.5;cursor:not-allowed}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+    .stat span{color:#64748b;font-size:13px}.stat strong{display:block;font-size:30px;margin-top:8px}
+    .charts{display:grid;grid-template-columns:1fr 1fr;gap:18px}.chartbox{height:260px}
+    .tools{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}.tools input,.tools select{padding:10px;border:1px solid #cbd5e1;border-radius:8px;background:white}
+    .tools input{flex:1;min-width:200px}.tablewrap{overflow:auto;max-height:600px;border:1px solid #e2e8f0;border-radius:10px}
+    table{border-collapse:collapse;width:100%;font-size:12px;white-space:nowrap;background:white}
+    th{position:sticky;top:0;background:#eaf0fb;text-align:left;padding:11px;z-index:1}
+    td{padding:10px 11px;border-top:1px solid #edf0f5;max-width:340px;overflow:hidden;text-overflow:ellipsis}
+    td.inc{white-space:normal;min-width:180px;color:#92400e;background:#fffbeb;font-weight:bold}
+    .hidden{display:none}.error{color:#b91c1c;background:#fef2f2;padding:12px;border-radius:8px;margin-top:12px}
+    .note{font-size:12px;color:#64748b;margin-top:12px}.empty{text-align:center;padding:35px;color:#64748b}
+    @media(max-width:750px){.stats,.charts{grid-template-columns:1fr}.wrap{padding:22px 12px}h1{font-size:24px}}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <p style="font-weight:bold;letter-spacing:1px;color:#2457d6">SUMINISTROS · CONTROL Y SEGUIMIENTO</p>
+    <h1>Reporte de incidencias</h1>
+    <p>Carga el archivo Excel y consolida las incidencias de PRISMA, FEBECA, SILLACA y BEVAL en un solo reporte.</p>
+  </header>
+
+  <section class="panel">
+    <h2>1. Cargar archivo Excel</h2>
+    <div class="upload">
+      <input id="file" type="file" accept=".xlsx,.xls">
+      <button id="download" disabled>Descargar reporte Excel</button>
+    </div>
+    <p class="note">El archivo se procesa en tu navegador. No se envía a un servidor. Debe contener las hojas PRISMA, FEBECA, SILLACA y BEVAL, con una columna INCIDENCIA.</p>
+    <div id="error" class="error hidden"></div>
+  </section>
+
+  <div id="results" class="hidden">
+    <section class="stats">
+      <article class="stat"><span>Total de incidencias</span><strong id="total">0</strong></article>
+      <article class="stat"><span>Empresas con incidencias</span><strong id="companies">0</strong></article>
+      <article class="stat"><span>Archivo procesado</span><strong style="font-size:18px" id="filename"></strong></article>
+    </section>
+
+    <section class="charts" style="margin-top:18px">
+      <article class="panel"><h2>Incidencias por empresa</h2><div class="chartbox"><canvas id="bars"></canvas></div></article>
+      <article class="panel"><h2>Distribución porcentual</h2><div class="chartbox"><canvas id="pie"></canvas></div></article>
+    </section>
+
+    <section class="panel">
+      <h2>Todas las incidencias</h2>
+      <p id="shown"></p>
+      <div class="tools">
+        <select id="companyFilter"><option value="TODAS">Todas las empresas</option></select>
+        <input id="search" placeholder="Buscar por proveedor, asiento, incidencia...">
+      </div>
+      <div class="tablewrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+    </section>
+  </div>
+  <section id="empty" class="panel empty">El reporte aparecerá aquí después de cargar el archivo Excel.</section>
+</div>
+
+<script>
+(() => {
+  const EMPRESAS = ["PRISMA","FEBECA","SILLACA","BEVAL"];
+  const COLORS = ["#2563eb","#0d9488","#f59e0b","#8b5cf6"];
+  let records = [], headers = [], barChart = null, pieChart = null;
+  const $ = id => document.getElementById(id);
+  const key = v => String(v ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().toUpperCase();
+  const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const showError = msg => { $("error").textContent=msg; $("error").classList.remove("hidden"); };
+
+  $("file").addEventListener("change", async e => {
+    const file=e.target.files[0]; if(!file) return;
+    $("error").classList.add("hidden"); $("results").classList.add("hidden");
+    $("empty").classList.remove("hidden"); records=[]; headers=[];
+    try {
+      const wb=XLSX.read(await file.arrayBuffer(),{type:"array",cellDates:true});
+      for(const company of EMPRESAS){
+        const sheetName=wb.SheetNames.find(n=>key(n)===company);
+        if(!sheetName) continue;
+        const matrix=XLSX.utils.sheet_to_json(wb.Sheets[sheetName],{header:1,defval:"",raw:false});
+        const hi=matrix.findIndex(row=>Array.isArray(row)&&row.some(h=>key(h)==="INCIDENCIA"));
+        if(hi<0) continue;
+        const hs=matrix[hi].map((h,i)=>String(h||`COLUMNA_${i+1}`).trim());
+        const ix=hs.findIndex(h=>key(h)==="INCIDENCIA");
+        if(headers.length===0) headers=["EMPRESA","FILA_ORIGEN",...hs.filter(Boolean)];
+        for(let r=hi+1;r<matrix.length;r++){
+          const vals=matrix[r]||[];
+          const incidence=String(vals[ix]??"").trim();
+          if(!incidence) continue;
+          const obj={EMPRESA:company,FILA_ORIGEN:r+1};
+          hs.forEach((h,i)=>{if(h)obj[h]=vals[i] instanceof Date?vals[i].toLocaleDateString("es-ES"):(vals[i]??"");});
+          obj.EMPRESA=company; obj.FILA_ORIGEN=r+1; obj[hs[ix]]=incidence;
+          records.push(obj);
+        }
+      }
+      if(!records.length) throw new Error("No se encontraron incidencias no vacías. Verifica los nombres de las hojas y la columna INCIDENCIA.");
+      render(file.name);
+    } catch(err) { showError(err.message||"No se pudo leer el archivo."); }
+    e.target.value="";
+  });
+
+  function render(filename){
+    $("empty").classList.add("hidden"); $("results").classList.remove("hidden");
+    $("total").textContent=records.length;
+    const counts=EMPRESAS.map(c=>({company:c,total:records.filter(r=>r.EMPRESA===c).length}));
+    $("companies").textContent=counts.filter(x=>x.total>0).length;
+    $("filename").textContent=filename;
+    $("companyFilter").innerHTML='<option value="TODAS">Todas las empresas</option>'+EMPRESAS.map(c=>`<option>${c}</option>`).join("");
+    if(barChart)barChart.destroy(); if(pieChart)pieChart.destroy();
+    barChart=new Chart($("bars"),{type:"bar",data:{labels:counts.map(x=>x.company),datasets:[{label:"Incidencias",data:counts.map(x=>x.total),backgroundColor:COLORS,borderRadius:7}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,ticks:{precision:0}}}}});
+    const nonzero=counts.filter(x=>x.total>0);
+    pieChart=new Chart($("pie"),{type:"doughnut",data:{labels:nonzero.map(x=>x.company),datasets:[{data:nonzero.map(x=>x.total),backgroundColor:nonzero.map(x=>COLORS[EMPRESAS.indexOf(x.company)])}]},options:{responsive:true,maintainAspectRatio:false}});
+    $("thead").innerHTML="<tr>"+headers.map(h=>`<th>${esc(h)}</th>`).join("")+"</tr>";
+    renderTable();
+    $("download").disabled=false;
+  }
+
+  function renderTable(){
+    const company=$("companyFilter").value, term=$("search").value.toLocaleLowerCase("es");
+    const visible=records.filter(r=>(company==="TODAS"||r.EMPRESA===company)&&(!term||Object.values(r).some(v=>String(v??"").toLocaleLowerCase("es").includes(term))));
+    $("shown").textContent=`${visible.length} registros mostrados de ${records.length} incidencias.`;
+    $("tbody").innerHTML=visible.map(r=>"<tr>"+headers.map(h=>`<td class="${key(h)==="INCIDENCIA"?"inc":""}" title="${esc(r[h])}">${esc(r[h])}</td>`).join("")+"</tr>").join("") || `<tr><td class="empty" colspan="${headers.length}">No hay resultados para este filtro.</td></tr>`;
+  }
+  $("companyFilter").addEventListener("change",renderTable);
+  $("search").addEventListener("input",renderTable);
+  $("download").addEventListener("click",()=>{
+    const data=records.map(r=>{const x={};headers.forEach(h=>x[h]=r[h]??"");return x;});
+    const ws=XLSX.utils.json_to_sheet(data,{header:headers});
+    ws["!cols"]=headers.map(h=>({wch:Math.min(42,Math.max(14,h.length+4))}));
+    ws["!autofilter"]={ref:XLSX.utils.encode_range({s:{r:0,c:0},e:{r:data.length,c:headers.length-1}})};
+    const out=XLSX.utils.book_new();XLSX.utils.book_append_sheet(out,ws,"TODAS LAS INCIDENCIAS");
+    XLSX.writeFile(out,"Reporte_Final_Todas_las_Incidencias.xlsx");
+  });
+})();
+</script>
+</body>
+</html>
